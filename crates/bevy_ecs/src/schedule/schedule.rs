@@ -628,6 +628,8 @@ impl Schedule {
 
         if !self.executor_initialized {
             self.executor.init(&self.executable);
+            self.executor
+                .set_deterministic(self.graph.settings.deterministic);
             self.executor_initialized = true;
         }
 
@@ -1611,6 +1613,17 @@ pub struct ScheduleBuildSettings {
     ///
     /// Defaults to `true`.
     pub report_sets: bool,
+    /// If set to true, systems with conflicting access and no ordering between them
+    /// (i.e. [ambiguities](Self::ambiguity_detection)) are forced to run in topological
+    /// order instead of whichever happens to become ready first. This makes the
+    /// schedule's results deterministic regardless of system timing, at the cost of some
+    /// parallel throughput.
+    ///
+    /// Only the multi-threaded executor is affected; the single-threaded executor is
+    /// already deterministic.
+    ///
+    /// Defaults to `false`.
+    pub deterministic: bool,
 }
 
 impl Default for ScheduleBuildSettings {
@@ -1629,6 +1642,7 @@ impl ScheduleBuildSettings {
             auto_insert_apply_deferred: true,
             use_shortnames: true,
             report_sets: true,
+            deterministic: false,
         }
     }
 }

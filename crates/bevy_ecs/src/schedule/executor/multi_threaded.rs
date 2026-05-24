@@ -71,6 +71,12 @@ struct SystemTaskMetadata {
     /// a system is skipped by an earlier system set condition or system stepping,
     /// and needs access to run its conditions but not for itself.
     condition_conflicting_systems: FixedBitSet,
+    /// Lower-index systems that conflict with this system in *any* way: body-vs-body,
+    /// this system's conditions vs their body, or this system's body vs their conditions.
+    /// In deterministic mode, this system may not start (evaluate conditions or run) until all
+    /// of these have completed, forcing every conflicting access — and thus every skip decision —
+    /// to happen in ascending (topological) index order regardless of timing.
+    lower_blocking: FixedBitSet,
     /// Indices of the systems that directly depend on the system.
     dependents: Vec<usize>,
     /// Is `true` if the system does not access `!Send` data.
@@ -128,6 +134,10 @@ pub struct ExecutorState {
     completed_systems: FixedBitSet,
     /// Systems that have run but have not had their buffers applied.
     unapplied_systems: FixedBitSet,
+    /// When `true`, conflicting systems are forced to execute in ascending index
+    /// (topological) order, making the schedule's results deterministic at the
+    /// cost of some parallel throughput.
+    deterministic: bool,
 }
 
 /// References to data required by the executor.
@@ -169,6 +179,7 @@ impl SystemExecutor for MultiThreadedExecutor {
             state.system_task_metadata.push(SystemTaskMetadata {
                 conflicting_systems: FixedBitSet::with_capacity(sys_count),
                 condition_conflicting_systems: FixedBitSet::with_capacity(sys_count),
+                lower_blocking: FixedBitSet::with_capacity(sys_count),
                 dependents: schedule.system_dependents[index].clone(),
                 is_send: schedule.systems[index].system.is_send(),
                 is_exclusive: schedule.systems[index].system.is_exclusive(),
@@ -192,6 +203,10 @@ impl SystemExecutor for MultiThreadedExecutor {
                         state.system_task_metadata[index2]
                             .conflicting_systems
                             .insert(index1);
+                        // `index2 < index1`, so the higher-index system waits for the lower one.
+                        state.system_task_metadata[index1]
+                            .lower_blocking
+                            .insert(index2);
                     }
                 }
 
@@ -204,6 +219,18 @@ impl SystemExecutor for MultiThreadedExecutor {
                         state.system_task_metadata[index1]
                             .condition_conflicting_systems
                             .insert(index2);
+                        // index1's conditions conflict with index2's body. Whichever has the
+                        // higher index must wait for the lower one, so the conflicting access
+                        // (and index1's skip decision) happens in index order.
+                        if index2 < index1 {
+                            state.system_task_metadata[index1]
+                                .lower_blocking
+                                .insert(index2);
+                        } else if index1 < index2 {
+                            state.system_task_metadata[index2]
+                                .lower_blocking
+                                .insert(index1);
+                        }
                     }
                 }
             }
@@ -221,6 +248,26 @@ impl SystemExecutor for MultiThreadedExecutor {
                         conflicting_systems.insert(sys_index);
                     }
                 }
+
+                // A set's conditions are evaluated lazily, by whichever member reaches
+                // evaluation first. To make that deterministic, pin the evaluation to the
+                // logical point of the set's lowest-index member `e`: every member waits for
+                // conflicting systems below `e`, and every conflicting system above `e` waits
+                // for `e`. So the set condition always sees exactly the writes from systems
+                // before `e` in index order, regardless of timing.
+                let members = &schedule.systems_in_sets_with_conditions[set_idx];
+                if let Some(e) = members.ones().next() {
+                    for c in conflicting_systems.ones() {
+                        if c < e {
+                            for m in members.ones() {
+                                state.system_task_metadata[m].lower_blocking.insert(c);
+                            }
+                        } else if c > e {
+                            state.system_task_metadata[c].lower_blocking.insert(e);
+                        }
+                    }
+                }
+
                 state
                     .set_condition_conflicting_systems
                     .push(conflicting_systems);
@@ -318,6 +365,10 @@ impl SystemExecutor for MultiThreadedExecutor {
     fn set_apply_final_deferred(&mut self, value: bool) {
         self.apply_final_deferred = value;
     }
+
+    fn set_deterministic(&mut self, deterministic: bool) {
+        self.state.get_mut().unwrap().deterministic = deterministic;
+    }
 }
 
 impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
@@ -413,6 +464,7 @@ impl ExecutorState {
             skipped_systems: FixedBitSet::new(),
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
+            deterministic: false,
         }
     }
 
@@ -570,6 +622,18 @@ impl ExecutorState {
             && !system_meta
                 .conflicting_systems
                 .is_disjoint(&self.running_systems)
+        {
+            return false;
+        }
+
+        // Deterministic mode: don't start (evaluate conditions or run) until every lower-index
+        // system that conflicts with this one — in its body or its run conditions — has
+        // completed (run or skipped). This forces both execution order and condition-evaluation
+        // order to follow ascending (topological) index order regardless of timing.
+        if self.deterministic
+            && !system_meta
+                .lower_blocking
+                .is_subset(&self.completed_systems)
         {
             return false;
         }

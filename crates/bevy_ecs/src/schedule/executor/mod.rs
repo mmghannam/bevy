@@ -40,6 +40,15 @@ pub trait SystemExecutor: Send + Sync {
     );
     /// Sets whether deferred system buffers should be applied after all systems have run.
     fn set_apply_final_deferred(&mut self, value: bool);
+    /// Sets whether conflicting systems with no ordering between them are forced to run
+    /// in topological order, making the schedule's results deterministic at the cost of
+    /// some parallel throughput.
+    ///
+    /// Executors that are already deterministic (such as the single-threaded executor)
+    /// can ignore this; the default implementation is a no-op.
+    fn set_deterministic(&mut self, deterministic: bool) {
+        let _ = deterministic;
+    }
 }
 
 /// Returns the default executor for the current platform.
